@@ -5,33 +5,39 @@ export const FALLBACK_RATES: Record<string, number> = {
   INR: 109.5025,
 };
 
-const CACHE_KEY = "fx_rates";
-const CACHE_TS_KEY = "fx_rates_ts";
+export interface FxRates {
+  perEuro: Record<string, number>;
+  note: string;
+}
+export const FALLBACK_FX: FxRates = { perEuro: FALLBACK_RATES, note: "Feste Ersatzkurse" };
+
+const CACHE_KEY = "fx";
 const TTL_MS = 24 * 60 * 60 * 1000;
 
-export async function fetchFxRates(): Promise<Record<string, number>> {
-  if (typeof window === "undefined") return { ...FALLBACK_RATES };
+function cachedRates(): (FxRates & { fetchedAt: number }) | null {
   try {
-    const ts = window.localStorage.getItem(CACHE_TS_KEY);
-    const cached = window.localStorage.getItem(CACHE_KEY);
-    if (ts && cached && Date.now() - Number(ts) < TTL_MS) {
-      return JSON.parse(cached) as Record<string, number>;
-    }
-    const resp = await fetch("https://open.er-api.com/v6/latest/EUR");
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const json = (await resp.json()) as { rates: Record<string, number> };
-    const rates: Record<string, number> = { EUR: 1, ...json.rates };
-    window.localStorage.setItem(CACHE_KEY, JSON.stringify(rates));
-    window.localStorage.setItem(CACHE_TS_KEY, String(Date.now()));
+    const cached = JSON.parse(localStorage.getItem(CACHE_KEY) ?? "null");
+    return cached?.perEuro?.USD && cached.note && cached.fetchedAt ? cached : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The request carries no personal data. */
+export async function fetchFxRates(): Promise<FxRates> {
+  const cached = cachedRates();
+  if (cached && Date.now() - cached.fetchedAt < TTL_MS) return cached;
+  try {
+    const response = await fetch("https://open.er-api.com/v6/latest/EUR");
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const json = (await response.json()) as { rates: Record<string, number>; time_last_update_unix: number };
+    if (!json.rates.USD) throw new Error("Unvollständige Kurse");
+    const day = new Intl.DateTimeFormat("de-AT", { dateStyle: "long" }).format(json.time_last_update_unix * 1000);
+    const rates: FxRates = { perEuro: { ...json.rates, EUR: 1 }, note: `Kurse vom ${day}` };
+    try { localStorage.setItem(CACHE_KEY, JSON.stringify({ ...rates, fetchedAt: Date.now() })); } catch { /* No cache, no harm. */ }
     return rates;
   } catch {
-    try {
-      const cached = window.localStorage.getItem(CACHE_KEY);
-      if (cached) return JSON.parse(cached) as Record<string, number>;
-    } catch {
-      // fall through to hardcoded fallback
-    }
-    return { ...FALLBACK_RATES };
+    return cached ?? FALLBACK_FX;
   }
 }
 

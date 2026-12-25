@@ -1,32 +1,20 @@
-import { clsx, type ClassValue } from "clsx";
-import {
-  addMonths,
-  differenceInCalendarDays,
-  endOfMonth,
-  format,
-  isAfter,
-  isBefore,
-  startOfDay,
-  startOfMonth,
-} from "date-fns";
-import { twMerge } from "tailwind-merge";
+import { addMonths, format, isAfter, isBefore, startOfDay } from "date-fns";
 
 import { convertCurrency } from "./currencies";
 import { parseDate } from "./validation";
 
 import type { BillingCycle, PaymentHistoryItem, Subscription } from "@/lib/types";
 
-export function cn(...inputs: ClassValue[]) {
-  return twMerge(clsx(inputs));
-}
-
 export function formatCurrency(amountCents: number, currency = "EUR") {
-  return new Intl.NumberFormat("de-AT", {
+  return new Intl.NumberFormat("de-DE", {
     style: "currency",
     currency,
     maximumFractionDigits: 2,
   }).format(amountCents / 100);
 }
+
+/** Months between two payments. */
+export const cycleMonths: Record<BillingCycle, number> = { monthly: 1, quarterly: 3, yearly: 12 };
 
 export function toMonthlyAmount(amountCents: number, billingCycle: BillingCycle) {
   if (billingCycle === "monthly") return amountCents;
@@ -35,7 +23,7 @@ export function toMonthlyAmount(amountCents: number, billingCycle: BillingCycle)
 }
 
 export function advanceDate(date: Date, billingCycle: BillingCycle, periods = 1) {
-  const months = { monthly: 1, quarterly: 3, yearly: 12 }[billingCycle];
+  const months = cycleMonths[billingCycle];
   if (!months) throw new Error("Ungültiger Abrechnungszyklus.");
   return addMonths(date, months * periods);
 }
@@ -74,21 +62,4 @@ export function summarizeTotalSpent(
   return paymentHistory
     .filter((entry) => entry.subscriptionId === subscriptionId)
     .reduce((total, entry) => total + (currency ? convertCurrency(entry.amountCents, entry.currency, currency, rates) : entry.amountCents), 0);
-}
-
-export function daysUntil(date: string) {
-  return differenceInCalendarDays(startOfDay(new Date(date)), startOfDay(new Date()));
-}
-
-export function monthBounds(date = new Date()) {
-  return {
-    start: startOfMonth(date),
-    end: endOfMonth(date),
-  };
-}
-
-/** Render legacy dates without crashing the repair form or detail panel. */
-export function formatStoredDate(value: string, pattern: string): string {
-  try { return format(parseDate(value), pattern); }
-  catch { return "Datum ungültig – bitte korrigieren"; }
 }

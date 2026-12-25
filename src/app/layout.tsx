@@ -1,30 +1,24 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 
-import { AppProviders } from "@/components/providers/app-providers";
+import { ServiceWorker } from "@/components/service-worker";
+import { themeScript } from "@/lib/theme";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Sublist",
-  description: "Premium personal subscription tracker",
+  title: "Meine Abos",
+  description: "Alle Abos, Termine und Kosten auf einen Blick",
+  appleWebApp: { capable: true, title: "Abos", statusBarStyle: "default" },
+  formatDetection: { telephone: false, date: false, email: false, address: false },
+  robots: { index: false },
 };
 
-export default function RootLayout({
-  children,
-}: Readonly<{
-  children: React.ReactNode;
-}>) {
+export const viewport: Viewport = { width: "device-width", initialScale: 1, viewportFit: "cover" };
+
+export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="en" suppressHydrationWarning className="h-full antialiased">
-      <head>
-        <script
-          dangerouslySetInnerHTML={{
-            __html: `try{var s=JSON.parse(localStorage.getItem('sublist-web-state')||'{}');var t=(s.settings||{}).appearance||'light';if(t==='dark'||(t==='system'&&window.matchMedia('(prefers-color-scheme:dark)').matches))document.documentElement.classList.add('dark');}catch(e){}`,
-          }}
-        />
-      </head>
-      <body className="min-h-full flex flex-col">
-        <AppProviders>{children}</AppProviders>
-      </body>
+    <html lang="de" suppressHydrationWarning>
+      <head><script dangerouslySetInnerHTML={{ __html: themeScript }} /></head>
+      <body>{children}<ServiceWorker /></body>
     </html>
   );
 }

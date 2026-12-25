@@ -1,63 +1,35 @@
 "use client";
 
-import { ThemeProvider, useTheme } from "next-themes";
-import {
-  createContext,
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { doc, onSnapshot, runTransaction } from "firebase/firestore";
 
 import { AuthGate } from "@/components/providers/auth-gate";
-import { assertDocumentFits, estimatedDocumentBytes } from "@/lib/document-size";
-import { subscriptionDateError } from "@/lib/validation";
-import { emptyAppData } from "@/data/seed";
+import { Notice } from "@/components/notice";
+import { draftToSubscription, emptyAppData, mergeSubscriptions, refreshHistory, upsertSubscription } from "@/lib/app-state";
+import { FALLBACK_FX, fetchFxRates, type FxRates } from "@/lib/currencies";
+import { assertDocumentFits } from "@/lib/document-size";
 import { db } from "@/lib/firebase";
 import { migrateFromLocalStorageIfNeeded } from "@/lib/migrate";
-import { FALLBACK_RATES, fetchFxRates } from "@/lib/currencies";
-import { changeStatus, draftToSubscription, mergeSubscriptions, refreshHistory, upsertSubscription } from "@/lib/app-state";
-import type {
-  AppData,
-  Category,
-  PaymentMethod,
-  SettingsState,
-  Subscription,
-  SubscriptionDraft,
-  SubscriptionStatus,
-} from "@/lib/types";
+import { applyAppearance } from "@/lib/theme";
+import type { AppData, SettingsState, Subscription, SubscriptionDraft } from "@/lib/types";
 
 const FIRESTORE_REF = doc(db, "sublist", "data");
 
-type AppContextValue = {
+/** Null when saved, otherwise the reason why nothing was saved. */
+export type SaveResult = Promise<string | null>;
+
+interface AppContextValue {
   data: AppData;
-  ready: boolean;
-  saving: boolean;
-  error: string | null;
-  fxRates: Record<string, number>;
-  addOrUpdateSubscription: (draft: SubscriptionDraft, previous?: Subscription) => Promise<{ ok: true } | { ok: false; error: string }>;
-  deleteSubscription: (subscriptionId: string) => Promise<boolean>;
-  updateSubscriptionStatus: (
-    subscriptionId: string,
-    status: SubscriptionStatus,
-  ) => Promise<boolean>;
-  updateSettings: (settings: Partial<SettingsState>) => Promise<boolean>;
-  addCategory: (category: Omit<Category, "id">) => Promise<boolean>;
-  removeCategory: (categoryId: string) => Promise<boolean>;
-  updateCategory: (categoryId: string, updates: Partial<Omit<Category, "id">>) => Promise<boolean>;
-  addPaymentMethod: (method: Omit<PaymentMethod, "id">) => Promise<boolean>;
-  removePaymentMethod: (paymentMethodId: string) => Promise<boolean>;
-  importSubscriptions: (rows: SubscriptionDraft[]) => Promise<boolean>;
-};
+  fx: FxRates;
+  /** The server has not confirmed the shown data for a while. */
+  offline: boolean;
+  saveSubscription: (draft: SubscriptionDraft, previous?: Subscription) => SaveResult;
+  deleteSubscription: (id: string) => SaveResult;
+  updateSettings: (settings: Partial<SettingsState>) => SaveResult;
+  importSubscriptions: (rows: SubscriptionDraft[]) => SaveResult;
+}
 
 const AppContext = createContext<AppContextValue | null>(null);
-
-function createId(prefix: string) {
-  return `${prefix}-${crypto.randomUUID()}`;
-}
 
 const REMOVED_PAYMENT_METHOD_IDS = new Set(["amex-gold", "n26-virtual"]);
 const RENAMED_PAYMENT_METHOD_IDS: Record<string, string> = {
@@ -98,217 +70,135 @@ function normalizeData(data: AppData): AppData {
   return refreshHistory(normalizePaymentMethods(data));
 }
 
-function ThemeSync({ children }: { children: React.ReactNode }) {
-  const { setTheme } = useTheme();
-  const { data } = useAppData();
+const FIREBASE_MESSAGES: Record<string, string> = {
+  unavailable: "Keine Verbindung zum Server. Es wurde nichts gespeichert.",
+  "permission-denied": "Dieses Konto darf nicht speichern.",
+  aborted: "Die Daten wurden gleichzeitig geändert. Bitte erneut sichern.",
+};
 
-  useEffect(() => {
-    setTheme(data.settings.appearance);
-  }, [data.settings.appearance, setTheme]);
-
-  return <>{children}</>;
+function saveError(cause: unknown): string {
+  const code = (cause as { code?: string } | null)?.code;
+  if (code) return FIREBASE_MESSAGES[code] ?? "Der Server hat das Speichern nicht bestätigt. Bitte die Verbindung prüfen und erneut sichern.";
+  return cause instanceof Error ? cause.message : "Speichern fehlgeschlagen. Bitte erneut versuchen.";
 }
 
 function AppStateProvider({ children }: { children: React.ReactNode }) {
-  const [fxRates, setFxRates] = useState<Record<string, number>>(FALLBACK_RATES);
-  const [data, setData] = useState<AppData>(emptyAppData);
-  const [ready, setReady] = useState(false);
-
-  const [saving, setSaving] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [fx, setFx] = useState<FxRates>(FALLBACK_FX);
+  const [data, setData] = useState<AppData | null>(null);
+  const [offline, setOffline] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const initializedRef = useRef(false);
-  const savingRef = useRef(false);
+  const confirmed = useRef(false);
+  const saving = useRef(false);
 
-  useEffect(() => { fetchFxRates().then(setFxRates).catch(() => {}); }, []);
+  useEffect(() => { fetchFxRates().then(setFx); }, []);
 
   useEffect(() => {
-    const timeout = setTimeout(() => setError("Daten konnten noch nicht vom Server geladen werden. Bitte die Verbindung prüfen."), 8000);
-    const unsub = onSnapshot(FIRESTORE_REF, { includeMetadataChanges: true }, snap => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // The stored copy appears first and the server usually confirms it right away.
+    const waitForServer = () => { timer ??= setTimeout(() => setOffline(true), 4000); };
+    waitForServer();
+    const unsubscribe = onSnapshot(FIRESTORE_REF, { includeMetadataChanges: true }, snap => {
       try {
         // An empty offline cache does not prove that the server document is empty.
         if (snap.exists()) setData(normalizeData(snap.data() as AppData));
         else if (!snap.metadata.fromCache) setData(emptyAppData());
-        if (!snap.metadata.fromCache && !snap.metadata.hasPendingWrites) {
-          clearTimeout(timeout);
-          initializedRef.current = true;
-          setReady(true);
-          setError(null);
-        }
+        setError(null);
       } catch {
-        initializedRef.current = false;
+        confirmed.current = false;
         setError("Die gespeicherten Daten sind ungültig. Es wurde nichts überschrieben.");
+        return;
       }
+      if (snap.metadata.fromCache) return waitForServer();
+      confirmed.current = true;
+      clearTimeout(timer);
+      timer = undefined;
+      setOffline(false);
     }, () => {
-      clearTimeout(timeout);
-      initializedRef.current = false;
-      setError("Datenzugriff fehlgeschlagen. Bitte Anmeldung, Verbindung und Firebase-Regeln prüfen.");
+      confirmed.current = false;
+      setError("Kein Zugriff auf die Daten. Bitte Anmeldung und Verbindung prüfen.");
     });
     // Migration itself is transactional and cannot overwrite an existing document.
-    migrateFromLocalStorageIfNeeded().catch(() => setError("Die Übernahme alter lokaler Daten ist fehlgeschlagen. Die lokale Kopie bleibt erhalten."));
-    return () => { clearTimeout(timeout); unsub(); };
+    migrateFromLocalStorageIfNeeded().catch(() => { /* Offline or denied. The local copy stays and the next start tries again. */ });
+    return () => { clearTimeout(timer); unsubscribe(); };
   }, []);
+
+  useEffect(() => { if (data) applyAppearance(data.settings.appearance); }, [data]);
 
   // Read the latest server version on every write. Firestore retries concurrent changes.
   // No side effects inside React state updaters and no offline overwrite queue.
-  const mutate = useCallback(async (updater: (current: AppData) => AppData, reportError: (message: string | null) => void = setActionError, refresh = true): Promise<boolean> => {
-    if (!initializedRef.current) { reportError("Bitte warten, bis die Daten erfolgreich geladen wurden."); return false; }
-    if (savingRef.current) { reportError("Ein Speichervorgang läuft bereits. Bitte kurz warten."); return false; }
-    savingRef.current = true;
-    setSaving(true);
-    reportError(null);
+  const mutate = useCallback(async (updater: (stored: AppData) => AppData): SaveResult => {
+    if (!confirmed.current) return "Der aktuelle Stand ist noch nicht geladen. Bitte die Verbindung prüfen.";
+    if (saving.current) return "Ein Speichervorgang läuft bereits. Bitte kurz warten.";
+    saving.current = true;
     try {
       await runTransaction(db, async transaction => {
         const snap = await transaction.get(FIRESTORE_REF);
         const stored = snap.exists() ? snap.data() as AppData : emptyAppData();
-        const current = refresh ? normalizeData(stored) : normalizePaymentMethods(stored);
-        const next = updater(current);
+        const next = updater(normalizePaymentMethods(stored));
         assertDocumentFits(next, stored);
         transaction.set(FIRESTORE_REF, next);
       });
-      return true;
+      return null;
     } catch (cause) {
-      reportError(cause instanceof Error ? `Nicht gespeichert: ${cause.message}` : "Speichern fehlgeschlagen. Bitte erneut versuchen.");
-      return false;
+      return saveError(cause);
     } finally {
-      savingRef.current = false;
-      setSaving(false);
+      saving.current = false;
     }
   }, []);
 
+  // Due payments of a new day also count while the app stays open.
   useEffect(() => {
     let day = new Date().toDateString();
-    const timer = setInterval(() => {
-      const nextDay = new Date().toDateString();
-      if (nextDay !== day) { day = nextDay; setData(current => normalizeData(current)); }
-    }, 60_000);
-    return () => clearInterval(timer);
+    const refresh = () => {
+      const today = new Date().toDateString();
+      if (today === day) return;
+      day = today;
+      setData(current => current && normalizeData(current));
+    };
+    const timer = setInterval(refresh, 60_000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => { clearInterval(timer); document.removeEventListener("visibilitychange", refresh); };
   }, []);
 
-  const value = useMemo<AppContextValue>(
-    () => ({
-      data,
-      ready,
-      saving,
-      error,
-      fxRates,
-      addOrUpdateSubscription: async (draft, previous) => {
-        try {
-          const subscription = draftToSubscription(draft);
-          let message = "Speichern fehlgeschlagen.";
-          const ok = await mutate(current => upsertSubscription(current, subscription, previous), value => { if (value) message = value; });
-          return ok ? { ok: true } : { ok: false, error: message };
-        } catch (cause) {
-          return { ok: false, error: (cause as Error).message };
-        }
-      },
-      deleteSubscription: (subscriptionId) => {
-        return mutate((current) => ({
-          ...current,
-          subscriptions: current.subscriptions.filter(
-            (subscription) => subscription.id !== subscriptionId,
-          ),
-          paymentHistory: current.paymentHistory.filter(
-            (entry) => entry.subscriptionId !== subscriptionId,
-          ),
-        }), setActionError, false);
-      },
-      updateSubscriptionStatus: (subscriptionId, status) => {
-        return mutate((current) => {
-          const target = current.subscriptions.find(
-            (subscription) => subscription.id === subscriptionId,
-          );
-          if (!target) return current;
+  const actions = useMemo(() => ({
+    fx, offline,
+    saveSubscription: async (draft, previous) => {
+      try {
+        const subscription = draftToSubscription(draft);
+        return await mutate(stored => upsertSubscription(stored, subscription, previous));
+      } catch (cause) { return saveError(cause); }
+    },
+    // Works without booking new payments, so it always makes the document smaller.
+    deleteSubscription: id => mutate(stored => ({
+      ...stored,
+      subscriptions: stored.subscriptions.filter(sub => sub.id !== id),
+      paymentHistory: stored.paymentHistory.filter(entry => entry.subscriptionId !== id),
+    })),
+    updateSettings: settings => mutate(stored => ({ ...stored, settings: { ...stored.settings, ...settings } })),
+    importSubscriptions: async rows => {
+      try {
+        if (!rows.length) throw new Error("Die Datei enthält keine Abos.");
+        const imported = rows.map(draftToSubscription);
+        return await mutate(stored => mergeSubscriptions(refreshHistory(stored), imported));
+      } catch (cause) { return saveError(cause); }
+    },
+  } satisfies Omit<AppContextValue, "data">), [fx, offline, mutate]);
 
-          const updated = changeStatus(target, status);
-          return { ...current, subscriptions: current.subscriptions.map(s => s.id === subscriptionId ? updated : s) };
-        });
-      },
-      updateSettings: (settings) => {
-        return mutate((current) => ({
-          ...current,
-          settings: { ...current.settings, ...settings },
-        }));
-      },
-      addCategory: (category) => {
-        return mutate((current) => ({
-          ...current,
-          categories: [
-            ...current.categories,
-            { ...category, id: createId("category") },
-          ],
-        }));
-      },
-      removeCategory: (categoryId) => {
-        return mutate((current) => ({
-          ...current,
-          categories: current.categories.filter((item) => item.id !== categoryId),
-        }));
-      },
-      updateCategory: (categoryId, updates) => {
-        return mutate((current) => ({
-          ...current,
-          categories: current.categories.map((cat) =>
-            cat.id === categoryId ? { ...cat, ...updates } : cat,
-          ),
-        }));
-      },
-      addPaymentMethod: (method) => {
-        return mutate((current) => ({
-          ...current,
-          paymentMethods: [
-            ...current.paymentMethods,
-            { ...method, id: createId("payment") },
-          ],
-        }));
-      },
-      removePaymentMethod: (paymentMethodId) => {
-        return mutate((current) => ({
-          ...current,
-          paymentMethods: current.paymentMethods.filter(
-            (method) => method.id !== paymentMethodId,
-          ),
-        }));
-      },
-      importSubscriptions: async (rows) => {
-        try {
-          if (!rows.length) throw new Error("Die Datei enthält keine Abos.");
-          const imported = rows.map(draftToSubscription);
-          return mutate(current => mergeSubscriptions(current, imported));
-        } catch (cause) { setActionError((cause as Error).message); return false; }
-      },
-    }),
-    [data, ready, saving, error, fxRates, mutate],
-  );
-
-  return <AppContext.Provider value={value}>
-    {error && <div role="alert" className="fixed inset-x-0 top-0 z-[100] bg-red-100 p-3 text-center text-sm text-red-900">{error} <button type="button" className="underline" onClick={() => window.location.reload()}>Neu laden</button> <button type="button" onClick={() => setError(null)}>Schließen</button></div>}
-    {actionError && <div role="alert" className="fixed inset-x-0 bottom-20 z-[100] bg-red-100 p-3 text-center text-sm text-red-900">{actionError} <button type="button" onClick={() => setActionError(null)}>Schließen</button></div>}
-    {ready && data.subscriptions.some(sub => subscriptionDateError(sub)) && <p role="status" className="bg-amber-100 p-3 text-sm text-amber-900">Einige Abos haben ungültige Datumswerte. Bitte in der Abo-Liste bearbeiten. Bis dahin werden dafür keine neuen Zahlungen berechnet.</p>}
-    {ready && estimatedDocumentBytes(data) > 850_000 && <p role="status" className="bg-amber-100 p-3 text-sm text-amber-900">Der Speicher wird knapp. Bitte Abos und Historie exportieren; nicht mehr benötigte Abos können weiterhin gelöscht werden.</p>}
-    {saving && <div role="status" className="fixed right-3 top-3 z-[100] rounded bg-[var(--surface)] p-2 text-sm">Wird gespeichert …</div>}
-    {ready ? children : <div role="status" className="p-8 text-center">Daten werden geladen …</div>}
-  </AppContext.Provider>;
+  if (error) return <Notice title="Keine Daten verfügbar" text={error} action="Neu laden" onAction={() => window.location.reload()} canSignOut />;
+  if (!data) {
+    return offline
+      ? <Notice title="Keine Verbindung" text="Der Server ist nicht erreichbar. Bitte die Verbindung prüfen." action="Neu laden" onAction={() => window.location.reload()} />
+      : <Notice title="Daten werden geladen …" busy />;
+  }
+  return <AppContext.Provider value={{ ...actions, data }}>{children}</AppContext.Provider>;
 }
 
 export function AppProviders({ children }: { children: React.ReactNode }) {
-  return (
-    <ThemeProvider attribute="class" defaultTheme="light" enableSystem>
-      <AuthGate>
-      <AppStateProvider>
-        <ThemeSync>{children}</ThemeSync>
-      </AppStateProvider>
-      </AuthGate>
-    </ThemeProvider>
-  );
+  return <AuthGate><AppStateProvider>{children}</AppStateProvider></AuthGate>;
 }
 
 export function useAppData() {
   const context = useContext(AppContext);
-
-  if (!context) {
-    throw new Error("useAppData must be used within AppProviders");
-  }
-
+  if (!context) throw new Error("useAppData must be used within AppProviders");
   return context;
 }

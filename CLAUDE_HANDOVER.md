@@ -1,61 +1,48 @@
 # Projektübergabe an Claude Code
 
-Dieses Dokument dient als kompakte technische Übergabe für die Weiterarbeit mit Claude Code.
+Kompakte technische Übergabe für die Weiterarbeit mit Claude Code.
 
 ## 1) Projektüberblick
 
-**Sublist Web** ist ein mobile-first Subscription-Tracker mit Apple-inspirierter UI, Dark-Mode-Unterstützung und Firestore-Persistenz.
+**Sublist Web** ist der Abo-Kalender als installierbare Web-App. Aussehen und Verhalten folgen der
+nativen iPhone-App; beide nutzen dasselbe Firestore-Dokument.
 
-- Framework: **Next.js 16** (App Router) + **TypeScript**
-- UI: **Tailwind CSS v4** + shadcn/Radix-basierte Komponenten
-- Icons: **lucide-react**
+- Framework: **Next.js 16** (App Router, eine Seite) + **TypeScript**, CSS ohne Framework
 - Persistenz: **Firebase Firestore** (ein Dokument: `sublist/data`)
 - Deployment: **GitHub Pages** via static export (`out/`) + GitHub Actions
 
 ## 2) Lokales Arbeiten
 
-```bash
-cp .env.local.example .env.local   # Firebase-Werte eintragen
-npm install
-npm run dev
-```
-
-App lokal unter: `http://localhost:3000`
-
-Wichtige Scripts:
-- `npm run dev` – lokale Entwicklung
-- `npm run build` – Production Build + Static Export nach `out/`
-- `npm run lint` – ESLint
+Befehle und Testdaten ohne echte Datenbank: siehe `README.md`. Zum Ausprobieren immer den
+Emulator verwenden (`npm run emulator`), nicht die echten Daten.
 
 ## 3) Architektur
 
 ```
 src/
-  app/                        Routen: /, /subscriptions, /calendar, /settings
+  app/                    Eine Seite, Manifest, globals.css; not-found leitet alte Adressen um
   components/
-    app/
-      app-shell.tsx           Sidebar (Desktop) + Tab-Bar (Mobile) + Layout
-      dashboard-screen.tsx    Dashboard mit Donut-Chart, Stat-Tiles, Upcoming
-      subscriptions-screen.tsx  Liste + Swipe (Archiv/Delete) + Archiv-Ansicht + Mobile Detail Sheet
-      calendar-screen.tsx     Monatsraster + Day Panel + Verlängerungsliste
-      settings-screen.tsx     Darstellung / Kategorien / Archiv / Benachrichtigungsstatus / Daten
-      subscription-form-dialog.tsx  Mobile: BottomSheet mit Beliebt-Grid; Desktop: Dialog
-      mobile-detail-sheet.tsx BottomSheet mit Swipe-to-close (Abo-Details, Edit, Delete)
-      brand-avatar.tsx        Logo-Resolver (SVG-Map + simple-icons Fallback)
     providers/
-      app-providers.tsx       AppContext: Daten, alle Mutations, FX-Rates, Theme-Sync
-    ui/
-      bottom-sheet.tsx        Portal-BottomSheet mit Swipe-to-close Geste
-      ...                     Button, Card, Dialog, Select, etc.
+      app-providers.tsx   useAppData(): Daten, Kurse, Speichern, Löschen, Import, Einstellungen
+      auth-gate.tsx       Google-Anmeldung, löscht lokale Daten ohne Sitzung
+    dashboard.tsx         Startseite: Summe, Kalender, Demnächst
+    calendar.tsx          Kalenderblatt, Umblättern, Tage antippen
+    day-card.tsx          Abos eines Tages
+    annual.tsx            Jahresprognose nach Kategorien
+    subscription-list.tsx Alle Abos
+    subscription-form.tsx Anlegen, Bearbeiten, Logo, Zahlungen, Löschen
+    settings.tsx          Darstellung, Währung, CSV, Abmelden
+    sheet.tsx             Von unten einfahrende Seite, passt sich der Tastatur an
+    badge.tsx notice.tsx hooks.ts service-worker.tsx
   lib/
-    firebase.ts               Firebase App Init (aus NEXT_PUBLIC_* Env Vars)
-    migrate.ts                One-time Migration localStorage → Firestore
-    types.ts                  AppData, Subscription, Category, PaymentMethod, …
-    utils.ts                  formatCurrency, calculateNextDueDate, advanceDate, …
-    currencies.ts             FX-Rates (open.er-api.com + Fallback), EUR/USD/TRY/INR
-    csv.ts                    CSV Import/Export
-  data/
-    seed.ts                   Demo-Seeddaten (wird in Firestore geschrieben wenn leer)
+    app-state.ts          Reine Änderungen an den Daten
+    calendar.ts           Fälligkeiten, Summen, Datumstexte
+    paper.ts              Zeichnet Blatt und Umblättern auf ein Canvas
+    logos.ts              Logo zu Schlüssel oder Name, Vorschläge beim Tippen
+    currencies.ts csv.ts validation.ts migrate.ts theme.ts …
+public/sw.js              Start ohne Verbindung
+scripts/icons.mjs         Erzeugt public/icons vor jedem Build (nicht eingecheckt)
+tests/emulator/           Erfundene Testdaten und Regeln für den Emulator
 ```
 
 ## 4) Datenfluss & Persistenz (Review-Korrekturen September 2026)
@@ -76,39 +63,32 @@ src/
   oder Kalender. Archivierte Abos bleiben separat erreichbar.
 - AuthGate wird mit `NEXT_PUBLIC_FIREBASE_ALLOWED_UID` aktiviert. Firebase-Console-
   Schritte und echte serverseitige Regeln: `docs/firebase-owner-setup.md`.
-  Ohne Einrichtung ist das Sicherheitsproblem ausdrücklich noch offen.
+- `upsertSubscription()` bucht fällige Zahlungen selbst nach, mit altem Betrag und nur bis zu
+  einem rückwirkenden Enddatum. Die Ergebnisse stimmen mit der iPhone-App überein.
 
-## 5) Dark Mode
+## 5) Darstellung
 
-- `next-themes` mit `attribute="class"` setzt `.dark` auf `<html>`.
-- `ThemeSync`-Komponente brückt App-State (`data.settings.appearance`) → next-themes.
-- Screens (Calendar, Settings, Form) verwenden `useTheme()` → `resolvedTheme` um inline-style Token-Sets zu wählen (DARK/LIGHT Objekte).
-- CSS-Variablen (`--bg`, `--surface`, `--accent`, `--text`, `--sub`, `--border`) sind in `globals.css` für `.dark`/`.light` gesetzt.
+- `data-theme` auf `<html>` aus `settings.appearance`; ohne Angabe gilt das Gerät.
+  Farben stehen als `light-dark()` in `globals.css`. `themeScript` verhindert ein Aufblitzen.
+- Bei „Bewegung reduzieren“ entfallen Umblättern und Einfahren.
 
-## 6) Screens — Ist-Zustand
+## 6) Eigenheiten auf dem iPhone
 
-| Screen | Status | Besonderheiten |
-|---|---|---|
-| Dashboard | ✅ hi-fi | Donut SVG, Stat-Tiles, Upcoming-List |
-| Subscriptions | ✅ hi-fi | Filter-Pills (Alle/Monatlich/Jährlich) + Archiv, Swipe (Archiv/Delete), MobileDetailSheet |
-| Calendar | ✅ hi-fi | Monday-first Grid, Day Panel, Verlängerungsliste, theme-aware |
-| Settings | ✅ hi-fi | 4 Gruppen, Dark-Mode Toggle, Währung, Kategorien, CSV-Daten |
-| Add/Edit Form | ✅ hi-fi | Mobile: BottomSheet (Beliebt + Grouped-Rows); Desktop: Dialog |
-| Bottom Sheet | ✅ | Swipe-to-close Geste implementiert |
+- Firebase öffnet das Anmeldefenster in einer installierten App über einen Link und kann es
+  danach nicht schließen. `auth-gate.tsx` umgeht das, indem es `navigator.standalone` verdeckt.
+- Die Tastatur verkleinert die Seite nicht. `sheet.tsx` endet deshalb über der Tastatur.
+- Zusätzlich zur Vorschau im Browser immer die installierte App prüfen.
 
 ## 7) GitHub Pages / CI
 
 - `.github/workflows/deploy.yml` triggert auf Push nach `main`.
 - Build injiziert `NEXT_PUBLIC_FIREBASE_*` aus GitHub Repository Secrets.
 - `next.config.ts`: `output: "export"`, `basePath: "/sublist-web"` (nur Production).
-- `BrandAvatar` löst Asset-Pfad intern auf — nie manuell duplizieren.
+- Adressen von Dateien immer mit `basePath` aus `src/lib/base-path.ts` bilden.
 
 ## 8) Offene Themen
 
-1. Firebase-Owner-Anmeldung und Regeln manuell aktivieren (siehe Setup-Dokument).
-2. Mobile/Desktop mit echter Anmeldung und zwei Geräten nach Rollout prüfen.
-3. Echte Benachrichtigungen sind noch nicht implementiert; keine scheinbar aktiven Schalter.
-4. Optional: vollständiger JSON-Backup/Restore und manuell bestätigte Zahlungshistorie.
+Siehe `TODO.md`.
 
 ## 9) Done-Definition für Änderungen
 
@@ -120,15 +100,13 @@ src/
 ## 10) Wichtige Hinweise
 
 - **Keine neue Context-Ebene** einführen — alles läuft über `useAppData()`.
-- **`setData` nie direkt** in neuen Mutations verwenden — immer über `mutate()` damit Firestore-Sync greift.
-- **Tailwind v4:** kein `tailwind.config.ts`, Konfiguration liegt in `globals.css`.
+- Änderungen an den Daten nur über die Funktionen aus `useAppData()`, sie schreiben in einer Transaktion.
 - Bei Route-/Asset-Änderungen `basePath`-Kompatibilität nicht brechen.
-- `.env.local` ist in `.gitignore` — niemals committen.
+- `.env.local` ist in `.gitignore` — niemals committen. Das Repository ist öffentlich.
 
 ## Review-Nacharbeit
 
-25 Regressionstests. Formularfehler lokal, Lade-/Aktionsfehler getrennt und schließbar.
+Formularfehler lokal, Lade-/Aktionsfehler getrennt und schließbar.
 Beschädigte Bestandsdaten bleiben bearbeitbar, keine Historiengenerierung bis zur
 Datumskorrektur. Speicherwarnung/Write-Prüfung in `document-size.ts`; Löschpfad ohne
-History-Refresh, damit Speicherbereinigung möglich bleibt. Kleine Donut-Aufschlüsselung
-mit Top 4 + Sonstige. Details und bewusste `historyThrough`-Semantik in README.
+History-Refresh, damit Speicherbereinigung möglich bleibt. Details und bewusste `historyThrough`-Semantik in README.

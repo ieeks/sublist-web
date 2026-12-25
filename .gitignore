@@ -41,5 +41,10 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 
-# svgl icons — downloaded by CI (scripts/fetch-svgl.mjs), not committed
-/public/assets/svgl/
+# logos written by scripts/icons.mjs
+/public/icons/
+/public/icons.json
+
+# local test server and emulator logs
+/.serve/
+*-debug.log

@@ -2,12 +2,11 @@
 
 ## Manuell
 
-- Firebase-Owner-Zugriff aktivieren und testen: [Anleitung](docs/firebase-owner-setup.md).
-- Nach Rollout Mobile/Desktop sowie Anmeldung und Synchronisierung auf zwei Geräten prüfen.
+- Nach dem Rollout die Google-Anmeldung in der installierten App auf dem iPhone prüfen.
 
 ## Optionale Features
 
-- Echte Erinnerungen statt des Status „Noch nicht verfügbar“.
+- Erinnerungen vor einer Zahlung.
 - Vollständiges JSON-Backup/Restore mit Vorschau.
 - Historische Zahlungen manuell bestätigen/korrigieren; automatische Werte sind Schätzungen.
 
